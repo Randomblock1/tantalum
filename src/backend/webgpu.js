@@ -195,6 +195,8 @@ export async function makeWebGPUBackend(canvas, device, adapter) {
             targets: [
                 {
                     format: "rgba32float",
+                    // Compose only reads .rgb; skip the alpha channel's blend+write.
+                    writeMask: GPUColorWrite.RED | GPUColorWrite.GREEN | GPUColorWrite.BLUE,
                     blend: {
                         color: { operation: "add", srcFactor: "one", dstFactor: "one" },
                         alpha: { operation: "add", srcFactor: "one", dstFactor: "one" },
