@@ -81,3 +81,39 @@ Loop usage: `node bench/run.mjs > run.log 2>&1` then `grep -A30 ===METRICS=== ru
 ## Baseline
 
 See `results.tsv` (untracked). First row is the unmodified core.
+
+## Results so far (jun26, Apple Metal / Chromium-for-Testing, headed)
+
+**The unmodified WebGPU path was broken** before any optimization: commit
+`c2b210f` ("Optimize WebGPU frame batching") set `minBindingSize: 16` on the
+`compose` and `ray`/splat uniform bindings, but those WGSL structs are 32 bytes
+(a `vec3f` pad → 16-byte alignment → struct rounds to 32). Dawn rejected both
+render pipelines as invalid, so the renderer drew **nothing** on real hardware.
+Fixed in `6c22b1f` (make the pads three scalar `f32`s → true 16-byte structs).
+This is the dominant win: blank/garbage → correct image. The fix is independent
+of the harness and worth landing on master.
+
+GPU-time breakdown of the (now working) renderer, scene6 @ 512×288:
+- **splat (line rasterization) ≈ 80%** — the bottleneck. ~2.6 ms per draw for
+  262144 line instances × 12 bounces × 24 waves.
+- trace (compute) ≈ 3%, composite ≈ negligible, per-wave CPU/transition
+  overhead ≈ 16%.
+
+The splat is **hardware-bound** on Apple Metal (TBDR). Isolated A/B tests:
+- `exp1` rgba16float blend targets → no speedup (TBDR blends in tile memory, so
+  format ≠ bandwidth) AND breaks the image (fp16 accumulation). **discarded.**
+- `exp2/3` storage→vertex-fetch + narrow attributes → image identical but ~0.8%
+  *slower*; splat read cost is path/format-independent. **discarded.**
+- `exp4` skip the unused alpha-channel write in the splat → consistent ~0.8%
+  faster, image identical. **kept.**
+
+Splat splits ~1.5 ms fixed geometry/binning + ~1.0 ms fragment/fillrate; neither
+half yields to format/read-path/attribute-width changes. The remaining ~16%
+per-wave overhead is GPU compute↔render transitions forced by the 2-buffer
+ping-pong; reducing it needs a multi-buffer restructure (batch all traces, then
+all splats) — a larger, riskier change not yet attempted.
+
+**Measurement note:** absolute ms drifts ~8% across separate browser launches
+(thermal). Only *interleaved same-session A/B* (checkout baseline, run; checkout
+candidate, run; repeat) is trustworthy for keep/revert. The image gate is rock
+solid: deterministic-seeded, self-variance relerr ≈ 5e-6.
