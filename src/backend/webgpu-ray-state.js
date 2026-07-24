@@ -10,8 +10,10 @@ export function getRayStateLayout(size) {
 }
 
 export function createProceduralSplatDrawArgs(raysDrawCount) {
+    // Flat line-list: raysDrawCount vertices (2 per ray segment), a single instance.
+    // See shaders/wgsl/ray.wgsl - ray index is vertexIndex>>1.
     return {
-        vertexCount: 2,
-        instanceCount: raysDrawCount / 2,
+        vertexCount: raysDrawCount,
+        instanceCount: 1,
     };
 }

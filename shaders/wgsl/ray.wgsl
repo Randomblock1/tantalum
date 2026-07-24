@@ -21,9 +21,13 @@ struct VSOut {
     @location(0)       color: vec3f,
 }
 
+// One flat non-instanced line-list draw: vertex 2i/2i+1 are the endpoints of ray i.
+// A draw of 2*rayCount vertices lets the GPU batch vertex work in wide SIMD groups;
+// the previous shape (2 vertices x rayCount instances) processes one tiny instance
+// per primitive and is geometry-throughput bound.
 @vertex
-fn vs(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) instanceIndex: u32) -> VSOut {
-    let ix = instanceIndex;
+fn vs(@builtin(vertex_index) vertexIndex: u32) -> VSOut {
+    let ix = vertexIndex >> 1u;
     let rgbLambda = rgbLambdaA[ix];
     let posA = posDirA[ix].xy;
     var out: VSOut;
@@ -33,7 +37,7 @@ fn vs(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) instance
         return out;
     }
     let posB = posDirB[ix].xy;
-    let pos  = select(posA, posB, vertexIndex == 1u);
+    let pos  = select(posA, posB, (vertexIndex & 1u) == 1u);
     let dir  = posB - posA;
     let bias = clamp(length(dir) / max(max(abs(dir.x), abs(dir.y)), 1e-30), 1.0, SQRT2);
     out.pos   = vec4f(pos.x / U.aspect, pos.y, 0.0, 1.0);
