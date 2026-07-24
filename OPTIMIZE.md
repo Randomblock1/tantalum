@@ -230,6 +230,42 @@ capped by arithmetic before any of them are worth writing:
   group under 8x8 covers 4 rows x 8 consecutive rays = four 128 B-aligned runs,
   and 512 contiguous bytes is also four 128 B lines. Identical transaction count.
 
+### Second idea round (jul24) — scheduling and raster-engine alternatives, all dropped
+
+A follow-up pass (own candidates + a multi-agent ideation sweep) produced three
+more ideas worth a benchmark run. All were probed against the frozen harness and
+dropped; together they close off the last _image-preserving_ idea families:
+
+- **Quad-raster splat** — draw each segment as a 1 px-wide pair of triangles
+  instead of a hardware line, energy-matched (no diamond-rule `bias`, coverage ~
+  segment length). The image survived (relerr 2.9e-3, PASS) but the time was
+  **1511 ms vs 891 ms baseline — 70% slower**. Apple's line rasterizer is far
+  better than thin-triangle raster here: twice the primitives to bin, ~sqrt(2)
+  more fragments on diagonals, near-zero coverage per triangle. This also
+  retroactively strengthens the compute-splat kill: every alternative way of
+  generating these fragments loses to the line unit.
+- **K-way accumulation-target round-robin** — after wave 0, all 276 splat passes
+  serialize on `screenBuffer` via a store->load chain; splitting them round-robin
+  across K targets (folded back with additive blits each wave) makes adjacent
+  passes hazard-free so the driver could overlap them. Measured: K=2 and K=4 both
+  noise-or-worse (paired deltas +8.1/+26.6/-1.4 ms; loses in both orderings).
+  There are no inter-pass bubbles to fill — the GPU is already
+  fragment-saturated within each pass.
+- **Hoisted-wave encode** — encode init + all 12 traces of a wave, then all 12
+  splats (ray-state ring deepened 4 -> 14), collapsing 24 encoder alternations
+  per wave into one compute pass + 12 render passes so the 40 ms of trace
+  wall-clock exposure could hide under splat fragment work. Bit-identical image
+  (relerr at self-variance). Measured: paired deltas -1.1/+1.0/+23.7 ms — no win
+  in either direction. Trace time is genuinely serial on this driver even when
+  handed a perfectly overlappable schedule.
+
+The structural conclusion from the last two: Dawn/Metal executes this frame's
+passes effectively serially and the machine is saturated by splat raster+blend
+throughout, so **no pass-scheduling rearrangement can win** — the serial pass
+chain costs nothing and hidden concurrency is already exhausted. Combined with
+the quad result, both remaining directions (schedule the same fragments better /
+generate the same fragments differently) are now measured dead ends.
+
 ### Untried
 
 The only remaining lever is **fewer rasterized fragments**, and every way to get
