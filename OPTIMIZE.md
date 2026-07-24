@@ -63,6 +63,13 @@ node bench/run.mjs            # prints the ===METRICS=== block (one timed run)
 node bench/run.mjs --capture  # (re)writes bench/reference.json from current code
 ```
 
+The runner uses Chrome's **new** headless mode (`channel: "chromium"` +
+`headless`), which keeps the GPU process and still reports a real adapter
+(vendor `apple`, architecture `metal-3`) — unlike the default
+`chrome-headless-shell`, which has no GPU. Verified equivalent to the previous
+headed runner on the same workload: 892.8 ms vs 894 ms, gate PASS at relerr
+5e-6. `BENCH_HEADED=1` restores a visible window for debugging.
+
 Loop usage: `node bench/run.mjs > run.log 2>&1` then `grep -A30 ===METRICS=== run.log`.
 
 ## Comparability / noise handling
@@ -96,16 +103,54 @@ of the harness and worth landing on master.
 **Net result: 943 ms -> 894 ms, ~5.3% faster** (order-alternating A/B, 3 rounds,
 no overlap), image bit-identical throughout (relerr 5e-6).
 
-### Where the time goes (scene6 @ 512x288, throughput methodology)
+### Where the time goes (scene6 @ 512x288, differential wall-clock)
 
-The splat (rasterizing each ray segment as an additively-blended line) dominates.
-Scaling laws, measured with real `renderBatch` waves:
+Measured by removing one component at a time from the real `renderBatch` path
+(components dropped by wrapping the backend frame object, so no core edit), and
+by sweeping segment length at a fixed primitive count. Reproduced in both
+orderings within one browser session. Of ~910 ms:
 
-- Time is **almost exactly proportional to ray count** (66k -> 9.2 ms,
-  131k -> 18.5 ms, 262k -> 38.9 ms). Cost is per-ray-per-bounce, i.e. per line
-  primitive.
-- Varying resolution at fixed ray count shows only **~20-30% is fragment/fillrate**;
-  the rest is fixed per-primitive geometry cost (~8.9 ns per line primitive).
+| stage                                         | ms   | share |
+| --------------------------------------------- | ---- | ----- |
+| trace compute (12 dispatches/wave)            | 40   | 4.4%  |
+| splat primitive setup (75.5M line primitives) | 33   | 3.6%  |
+| splat rasterization (fragment generation)     | ~440 | 48%   |
+| splat framebuffer write                       | ~38  | 4%    |
+| splat additive blend (read-modify-write)      | ~376 | 41%   |
+| init + blit + composite + all JS encoding     | ~3   | 0.3%  |
+
+**The workload is fill/blend-rate bound.** It is not bandwidth bound (~12.7 GB/s
+against ~200 GB/s available on this M2 Pro), not ALU bound (the trace runs at
+~1.5% of FP32 peak), and not overhead bound (all CPU-side encoding for 24 waves
+is 3 ms).
+
+Supporting measurements:
+
+- Degenerate zero-length lines, primitive count unchanged: **33 ms** for the whole
+  24-wave workload -> 0.43 ns per line primitive. Primitive setup is 3.6%.
+- Scaling segment length at fixed resolution and primitive count (a probe const
+  in `ray.wgsl`): 951 / 646 / 489 / 333 ms at scale 1 / 0.5 / 0.25 / 0.0625.
+  Linear fit: ~292 ms fixed + ~659 ms proportional to rasterized length.
+- Removing the blend: 925 -> 549 ms. Additionally removing the write: -> 511 ms.
+
+#### Correction to an earlier claim in this document
+
+This section previously stated that "only ~20-30% is fragment/fillrate; the rest
+is fixed per-primitive geometry cost (~8.9 ns per line primitive)", inferred from
+a resolution sweep at fixed ray count. That inference was wrong, and the direct
+measurements above refute it (per-primitive cost is 0.43 ns, not 8.9 ns).
+
+The trap: for **line** primitives, fragment count scales with the _linear_
+dimension, not with area. Halving the resolution removes only half the fragments
+while doubling per-pixel blend contention, so wall-clock barely moves — which
+reads as "fragments don't matter". Measured here, the resolution sweep is even
+non-monotonic: 512x288 -> 924 ms but 64x36 -> 981 ms, i.e. removing 87% of the
+fragments made it _slower_, because at low resolution the additive blend
+serialises on a few hot pixels. Vary segment length at fixed resolution instead;
+that isolates fragment count cleanly.
+
+"Time is proportional to ray count" is still true, but it does not discriminate
+between the two models — both predict it — so it was never evidence for either.
 
 ### Kept
 
@@ -151,9 +196,55 @@ Scaling laws, measured with real `renderBatch` waves:
 contract with identical total vertex work, so the assertion was updated to match.
 The measurement referee itself (metric, image gate, fixtures) was never touched.
 
+### Mechanical-sympathy pass (jul24) — ideas measured and dropped
+
+With the corrected traffic map, whole families of candidate optimizations are
+capped by arithmetic before any of them are worth writing:
+
+- **Anything on the trace side** — RNG strength reduction (`rand()` does three
+  vec4 divides by compile-time constants, which the compiler will not turn into
+  reciprocal multiplies without fast-math), splitting `posDir` AoS -> SoA so the
+  splat loads 8 B instead of 16 B, hoisting the per-ray-invariant `lambda` out of
+  `rgbLambda`, a 3-deep instead of 4-deep ray-state ring to fit the SLC: the
+  entire trace stage is **4.4%** of runtime, so every one of these is <1%
+  individually. Negligible — craft only.
+- **rgba16float blend target** — measured again with the corrected method:
+  913/939 ms vs 910/949 ms for rgba32float. No change. The blend is **rate**
+  bound, not width bound; a TBDR blends in tile memory, so halving the target
+  width does not halve the cost. (Independently confirms the earlier `exp1`
+  result, which had been recorded with a shakier rationale.)
+- **`@interpolate(flat)` on the splat colour** — both endpoints of a segment
+  compute an identical colour, so flat is numerically equivalent and skips
+  per-fragment interpolation. Measured: 911/914/959 ms flat vs 891/920/918 ms
+  interpolated. No win, if anything slightly worse. The 48% is fragment
+  _generation_, not fragment _shading_ — the fragment shader is already a single
+  move. This kills shader-side micro-optimization of the splat generally.
+- **Replacing the rasterizer with a compute shader that DDA-walks each segment
+  and atomically accumulates** (the "replace the general-purpose engine" move,
+  and what the previous "Untried" note pointed at). Refuted before writing it:
+  the no-write/no-blend arm still costs **511 ms**, so merely _generating_ these
+  fragments is 56% of runtime. A compute walk must generate the same fragments
+  with worse hardware, and its atomics serialise on exactly the hot pixels the
+  ROP already handles.
+- **Workgroup shape 8x8 -> 64x1** for the trace. Already optimal: a 32-lane SIMD
+  group under 8x8 covers 4 rows x 8 consecutive rays = four 128 B-aligned runs,
+  and 512 contiguous bytes is also four 128 B lines. Identical transaction count.
+
 ### Untried
 
-The per-primitive geometry cost (~70-80% of the splat) is the only large lever
-left. It is bounded by line-primitive throughput, so moving it needs an
-algorithmic change - fewer/longer segments, or a different splat representation -
-not a tuning change.
+The only remaining lever is **fewer rasterized fragments**, and every way to get
+them changes the image:
+
+- Culling segments whose throughput has decayed below a threshold was measured
+  against the gate: threshold 1e-3 -> no gain; 1e-2 -> ~5% faster at relerr
+  2.8e-3 (over half the tolerance budget, i.e. a real darkening); 3e-2 -> 24%
+  faster but **FAIL** at relerr 2.4e-2. Speed only arrives once visible energy is
+  deleted, so this is a product decision, not a free optimization.
+- Russian roulette would remove that bias in expectation, but note it would
+  _flatter this metric dishonestly_: the objective is ms for a fixed sample
+  count, and RR buys speed by adding variance, so it would look like a win while
+  needing more samples for equal image quality.
+
+Absent an algorithmic change of that kind, the renderer is at the hardware's
+line-rasterization + blend throughput, and the hard floor from removing blending
+entirely is only ~44%.

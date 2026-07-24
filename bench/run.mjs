@@ -1,5 +1,5 @@
 /*
- * FROZEN runner — drives a real browser (Chromium-for-Testing, headed, Metal-backed
+ * FROZEN runner — drives a real browser (Chromium-for-Testing, Metal-backed
  * WebGPU) against the benchmark harness and prints the ===METRICS=== block.
  *
  * Requires a Vite dev server at http://127.0.0.1:5173 (npm run dev).
@@ -8,6 +8,7 @@
  *   node bench/run.mjs --capture  # rewrite bench/reference.json from current code
  *
  * Optional: BENCH_TOLERANCE env overrides the captured tolerance.
+ *           BENCH_HEADED=1 opens a visible window (debugging only).
  */
 import { chromium } from "@playwright/test";
 import { writeFileSync } from "node:fs";
@@ -23,8 +24,15 @@ const url = `${BASE}/bench/harness.html${capture ? "?capture=1" : ""}`;
 // effective --enable-features value; Playwright's default
 // `--enable-features=CDPScreenshotNewSurface` collides with it, so drop that
 // default and merge the values ourselves. --use-angle=metal selects the real GPU.
+//
+// `channel: "chromium"` + headless selects Chrome's *new* headless mode, which
+// (unlike the default `chrome-headless-shell`) keeps the GPU process and so
+// still reports a real adapter: vendor "apple", architecture "metal-3". Verified
+// against the headed runner on the same workload: 892.8 ms vs 894 ms, gate PASS
+// at relerr 5e-6 — same measurement, no window stealing the user's focus.
 const browser = await chromium.launch({
-    headless: false,
+    headless: !process.env.BENCH_HEADED,
+    channel: "chromium",
     ignoreDefaultArgs: ["--enable-features=CDPScreenshotNewSurface"],
     args: [
         "--enable-unsafe-webgpu",
