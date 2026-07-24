@@ -74,4 +74,13 @@ export default [
             globals: { ...globals.node, ...browserGlobals },
         },
     },
+    {
+        /* bench/harness.js runs in the page; bench/run.mjs drives it from node. */
+        files: ["bench/**/*.js", "bench/**/*.mjs"],
+        languageOptions: {
+            ecmaVersion: 2022,
+            sourceType: "module",
+            globals: { ...globals.node, ...browserGlobals, tcore: "readonly" },
+        },
+    },
 ];
