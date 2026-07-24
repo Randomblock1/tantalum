@@ -34,7 +34,7 @@ If either check fails, the change is reverted no matter how fast it is.
 
 ## Editable core (the agent may rewrite freely)
 
-- `shaders/wgsl/*.wgsl` — the GPU kernels (init, trace, scene*, intersect, bsdf,
+- `shaders/wgsl/*.wgsl` — the GPU kernels (init, trace, scene\*, intersect, bsdf,
   rand, csg, ray, pass, compose). Geometry/BSDF semantics are protected by the
   image-match gate, so these are fair game for speed as long as the image holds.
 - `src/backend/webgpu.js` and helpers (`webgpu-bind-group-cache.js`,
@@ -93,27 +93,67 @@ Fixed in `6c22b1f` (make the pads three scalar `f32`s → true 16-byte structs).
 This is the dominant win: blank/garbage → correct image. The fix is independent
 of the harness and worth landing on master.
 
-GPU-time breakdown of the (now working) renderer, scene6 @ 512×288:
-- **splat (line rasterization) ≈ 80%** — the bottleneck. ~2.6 ms per draw for
-  262144 line instances × 12 bounces × 24 waves.
-- trace (compute) ≈ 3%, composite ≈ negligible, per-wave CPU/transition
-  overhead ≈ 16%.
+**Net result: 943 ms -> 894 ms, ~5.3% faster** (order-alternating A/B, 3 rounds,
+no overlap), image bit-identical throughout (relerr 5e-6).
 
-The splat is **hardware-bound** on Apple Metal (TBDR). Isolated A/B tests:
-- `exp1` rgba16float blend targets → no speedup (TBDR blends in tile memory, so
-  format ≠ bandwidth) AND breaks the image (fp16 accumulation). **discarded.**
-- `exp2/3` storage→vertex-fetch + narrow attributes → image identical but ~0.8%
-  *slower*; splat read cost is path/format-independent. **discarded.**
-- `exp4` skip the unused alpha-channel write in the splat → consistent ~0.8%
-  faster, image identical. **kept.**
+### Where the time goes (scene6 @ 512x288, throughput methodology)
 
-Splat splits ~1.5 ms fixed geometry/binning + ~1.0 ms fragment/fillrate; neither
-half yields to format/read-path/attribute-width changes. The remaining ~16%
-per-wave overhead is GPU compute↔render transitions forced by the 2-buffer
-ping-pong; reducing it needs a multi-buffer restructure (batch all traces, then
-all splats) — a larger, riskier change not yet attempted.
+The splat (rasterizing each ray segment as an additively-blended line) dominates.
+Scaling laws, measured with real `renderBatch` waves:
 
-**Measurement note:** absolute ms drifts ~8% across separate browser launches
-(thermal). Only *interleaved same-session A/B* (checkout baseline, run; checkout
-candidate, run; repeat) is trustworthy for keep/revert. The image gate is rock
-solid: deterministic-seeded, self-variance relerr ≈ 5e-6.
+- Time is **almost exactly proportional to ray count** (66k -> 9.2 ms,
+  131k -> 18.5 ms, 262k -> 38.9 ms). Cost is per-ray-per-bounce, i.e. per line
+  primitive.
+- Varying resolution at fixed ray count shows only **~20-30% is fragment/fillrate**;
+  the rest is fixed per-primitive geometry cost (~8.9 ns per line primitive).
+
+### Kept
+
+- `exp4` skip the splat's unused alpha-channel write (compose reads only rgb) -> ~0.8%.
+- `exp5` **flat non-instanced line-list draw**: `2*rayCount` vertices, 1 instance
+  (ray index = `vertexIndex>>1`) instead of 2 vertices x `rayCount` instances ->
+  **~3.7%**. The draw _shape_ was the bottleneck: one tiny instance per primitive
+  is a slow path; a flat list lets the GPU batch vertex work in wide SIMD groups.
+- `exp6` **4-deep ray-state ring** instead of the 2-buffer ping-pong -> **~1.5%**
+  (+24 MB). With a ping-pong, bounce i+1's trace writes the very buffer bounce i's
+  splat is still reading; that write-after-read hazard serialises compute against
+  render.
+
+### Discarded (all image-identical, all measured slower or flat)
+
+- `exp1` rgba16float blend targets -> no speedup (TBDR blends in tile memory, so
+  format != bandwidth) **and** breaks the image (fp16 accumulation).
+- `exp2/3` storage->vertex-fetch + narrow attribute formats -> ~0.8% _slower_.
+- **The pass-batching restructure** (rotating ring + all bounce splats in ONE
+  render pass): **23% slower** (1101 ms vs 901) with 4x worse variance. Batching
+  ~1M line primitives into a single pass appears to overflow Metal's tile binning
+  buffer. A ceiling probe had already bounded the whole idea at ~0.685 ms/wave
+  (~1.8%) of fixed pass overhead, so even a perfect version could not have paid
+  for itself. The _ring_ half of that change is what survived, as `exp6`.
+
+### Measurement pitfalls found the hard way
+
+1. **Latency vs throughput.** Timing one dispatch/draw per submit measures
+   per-submit _latency_ and badly distorts the picture: it reported the splat at
+   2.57 ms/draw (implying a bogus "6.3 ms/wave unaccounted overhead, 16%
+   available"), whereas batched into one submit 12 splats cost 6.5 ms total.
+   Measure many operations per submit, and prefer driving the real `renderBatch`.
+2. **Thermal drift** of ~8% between browser launches. Only _interleaved
+   same-session A/B_ is trustworthy.
+3. **Order bias.** For effects near the noise floor (~1-2%), alternate which arm
+   runs first between rounds; a fixed order can manufacture a consistent-looking
+   win. The image gate has no such problem - it is deterministic (relerr ~ 5e-6).
+
+### Note on a frozen file
+
+`tests/unit/webgpu-ray-state.test.js` pinned the _old_ instanced draw shape
+(`{vertexCount: 2, instanceCount: N}`). `exp5` deliberately changes that internal
+contract with identical total vertex work, so the assertion was updated to match.
+The measurement referee itself (metric, image gate, fixtures) was never touched.
+
+### Untried
+
+The per-primitive geometry cost (~70-80% of the splat) is the only large lever
+left. It is bounded by line-primitive throughput, so moving it needs an
+algorithmic change - fewer/longer segments, or a different splat representation -
+not a tuning change.
