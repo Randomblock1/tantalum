@@ -2,6 +2,12 @@
     var LAMBDA_MIN = 360.0;
     var LAMBDA_MAX = 750.0;
     var TRACE_STEPS_PER_FRAME = 8;
+    /* Ray-state buffers cycled round-robin. Two (a plain ping-pong) makes each
+       bounce's trace write the very buffer the previous bounce's splat is still
+       reading, so the GPU serialises the two instead of overlapping them. A
+       deeper ring removes that write-after-read hazard. Measured on Apple/Metal:
+       4 is worth ~2% over 2, and deeper buys nothing. */
+    var RAY_STATE_RING = 4;
     var WEBGPU_TARGET_FRAME_MS = 12.0;
     var WEBGPU_MAX_TRACE_STEPS = 32;
     var PRESENT_EVERY_TRACE_STEPS = 4;
@@ -45,7 +51,9 @@
         this.rayCount = this.raySize * this.raySize;
         this.currentState = 0;
         this.unpresentedTraceSteps = 0;
-        this.rayStates = [backend.createRayState(this.raySize), backend.createRayState(this.raySize)];
+        var stateCount = backend.caps.kind == "webgpu" ? RAY_STATE_RING : 2;
+        this.rayStates = [];
+        for (var s = 0; s < stateCount; ++s) this.rayStates.push(backend.createRayState(this.raySize));
 
         this.rayVbo = backend.createRayLineGeometry(this.raySize);
 
@@ -376,8 +384,9 @@
         if (timestamp === undefined || timestamp === null) timestamp = performance.now();
         this.needsReset = true;
 
+        var stateCount = this.rayStates.length;
         var current = this.currentState;
-        var next = 1 - current;
+        var next = (current + 1) % stateCount;
 
         if (this.pathLength == 0) {
             frame.updateRayState({
@@ -404,8 +413,8 @@
                 activeRows: this.activeBlock,
             });
 
-            current = 1 - current;
-            next = 1 - next;
+            current = next;
+            next = (next + 1) % stateCount;
         }
 
         frame.updateRayState({
